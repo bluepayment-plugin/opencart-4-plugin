@@ -22,6 +22,12 @@ Do najważniejszych funkcji modułu zalicza się:
 
 ### Opis zmian
 
+Wersja 1.0.11
+- Dodaliśmy kontrolę podpisu ITN oraz zgodności kwoty i waluty z zamówieniem.
+- Spóźnione powiadomienie PENDING nie cofa już opłaconego zamówienia.
+- Główna metoda płatności Autopay pozostaje dostępna, gdy nie można pobrać informacji o Visa Mobile.
+- Usunęliśmy dane formularza ustawień z logów modułu.
+
 Wersja 1.0.10
 - Dodaliśmy weryfikację konfiguracji waluty powiadomienia ITN i odrzucanie pustych kluczy, także zawierających wyłącznie białe znaki.
 - Ograniczyliśmy pobieranie i podgląd do plików logów modułu.

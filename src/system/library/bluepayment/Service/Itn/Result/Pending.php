@@ -8,16 +8,12 @@ final class Pending extends Result
 {
     public function canProcess(string $transactionStatus, int $orderStatusId): bool
     {
-        return $transactionStatus === ItnIn::PAYMENT_STATUS_PENDING &&
-            $orderStatusId !== $this->config->getStatusPending();
+        return $transactionStatus === ItnIn::PAYMENT_STATUS_PENDING;
     }
 
     public function process(int $orderId): void
     {
-        $this->model_checkout_order->addHistory(
-            $orderId,
-			$this->config->getStatusPending(),
-            $this->language->get('bluepayment_transaction_status_pending')
-        );
+        // Checkout already set the pending status. An ITN can arrive after
+        // a final result, so acknowledge it without writing order history.
     }
 }

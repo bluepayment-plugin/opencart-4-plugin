@@ -5,6 +5,7 @@ namespace Opencart\Catalog\Controller\Extension\BluePayment\Payment;
 require_once DIR_EXTENSION . 'bluepayment/system/library/bluemedia-sdk-php/index.php';
 
 use BlueMedia\OnlinePayments\Action\ITN\Transformer;
+use BlueMedia\OnlinePayments\Model\ItnIn;
 use Opencart\System\Library\BluePayment\Builder\ItnDataBuilder;
 use Opencart\System\Library\BluePayment\Builder\TransactionBuilder;
 use Opencart\System\Library\BluePayment\Dictionary\BluepaymentDictionary;
@@ -13,7 +14,7 @@ use Opencart\System\Library\BluePayment\Helper\Logger;
 use Opencart\System\Library\BluePayment\Helper\ParamSuffixer;
 use Opencart\System\Library\BluePayment\Provider\ServiceCredentialsProvider;
 use Opencart\System\Library\BluePayment\Service\Itn\Itn;
-use Opencart\System\Library\BluePayment\Service\Itn\Result\Result;
+use BlueMedia\OnlinePayments\Util\Formatter;
 use Psr\Log\LogLevel;
 use BlueMedia\OnlinePayments\Gateway;
 
@@ -168,89 +169,81 @@ class Bluepayment extends \Opencart\System\Engine\Controller
 			: Gateway::MODE_LIVE;
 	}
 
-	public function processItn()
+	public function processItn(): void
 	{
-		/** @var ItnDataBuilder $itnDataBuilder */
-		$itnDataBuilder = LibraryLoader::loadBluepaymentLibrary($this->registry, 'BluePayment/Builder/ItnDataBuilder', $this->registry);
-		/** @var Result $result */
-		$result = LibraryLoader::loadBluepaymentLibrary($this->registry, 'BluePayment/Service/Itn/Result/Result', $this->registry);
-		/** @var Itn $itn */
-		$itn = LibraryLoader::loadBluepaymentLibrary($this->registry, 'BluePayment/Service/Itn/Itn', $this->registry);
-
 		$orderId = null;
 
 		try {
-			$transactionConfirmed = true;
+			/** @var ItnDataBuilder $builder */
+			$builder = LibraryLoader::loadBluepaymentLibrary($this->registry, 'BluePayment/Builder/ItnDataBuilder', $this->registry);
+			$xml = $builder->parse($_POST['transactions'] ?? null);
+			$signedFields = $builder->build($xml);
+			$transaction = Transformer::toModel($xml);
+			$gateway = $this->createItnGateway($transaction->getCurrency(), (string)$xml->serviceID);
 
-			$transaction = Gateway::doItnIn();
-			if ($transaction->getCurrency() === '' || !$this->serviceCredentialsProvider->currencyServiceExists($transaction->getCurrency())) {
-				throw new \InvalidArgumentException('ITN currency is not configured.');
-			}
-
-			$service_credentials = $this->serviceCredentialsProvider->getCurrencyServiceCredentials($transaction->getCurrency());
-
-			$gateway = new Gateway(
-				$service_credentials->getServiceId(),
-				$service_credentials->getSharedKey(),
-				$this->getGatewayMode()
-			);
+			// The SDK verifies the signature here. Send the confirmation only after handling the order.
+			$response = $gateway->doItnInResponse($transaction, true, $signedFields);
 
 			$orderId = $this->paramSuffixer->removeSuffix($transaction->getOrderId());
-			$order = $this->model_checkout_order->getOrder($orderId);
+			$order = $this->getValidatedOrder($orderId, $transaction);
+			$this->handlePaymentStatus($transaction->getPaymentStatus(), $order);
 
-			$dataToHash = $itnDataBuilder->build(Gateway::getItnInXml());
-			$generatedOrderHash = Gateway::generateHash($dataToHash);
-
-			if ($generatedOrderHash !== $transaction->getHash()) {
-				$transactionConfirmed = false;
-
-				$this->logger->log(
-					LogLevel::WARNING,
-					'Hash mismatch',
-					[
-						'Order ID' => $orderId,
-						'Generated hash' => $generatedOrderHash,
-						'Received hash' => $transaction->getHash(),
-						'Transaction data' => $dataToHash
-					]
-				);
-			}
-
-			if ($transactionConfirmed) {
-				$success = LibraryLoader::loadBluepaymentLibrary($this->registry, 'BluePayment/Service/Itn/Result/Success', $this->registry);
-				$failure = LibraryLoader::loadBluepaymentLibrary($this->registry, 'BluePayment/Service/Itn/Result/Failure', $this->registry);
-				$pending = LibraryLoader::loadBluepaymentLibrary($this->registry, 'BluePayment/Service/Itn/Result/Pending', $this->registry);
-
-				$itn->addResult($failure);
-				$itn->addResult($success);
-				$itn->addResult($pending);
-				$itn->handle($transaction->getPaymentStatus(), (int) $orderId, (int) $order['order_status_id']);
-			}
-
-			$response = $gateway->doItnInResponse($transaction, $transactionConfirmed);
-
-			$this->logger->log(
-				LogLevel::INFO,
-				'ITN response in ' . __METHOD__,
-				[
-					'Order ID' => $orderId,
-					'ITN Data' => json_encode(Transformer::modelToArray($transaction)),
-					'Response' => json_encode($response)
-				]
-			);
-
-			$this->response->addHeader('Content-Type: application/xml'); // Change to XML
+			$this->logger->log(LogLevel::INFO, 'ITN response in ' . __METHOD__, ['Order ID' => $orderId]);
+			$this->response->addHeader('Content-Type: application/xml');
 			$this->response->setOutput($response);
 		} catch (\Throwable $e) {
-			$this->logger->log(
-				LogLevel::WARNING,
-				'Exception in ' . __METHOD__,
-				[
-					'Order ID' => $orderId,
-					'data' => $e
-				]
-			);
-			exit;
+			$this->logger->log(LogLevel::WARNING, 'Exception in ' . __METHOD__, [
+				'Order ID' => $orderId,
+				'reason' => $e->getMessage()
+			]);
+			http_response_code(400);
+			$this->response->setOutput('');
 		}
+	}
+
+	private function createItnGateway($currency, $serviceId): Gateway
+	{
+		if ($currency === '') {
+			throw new \InvalidArgumentException('Missing ITN currency.');
+		}
+
+		$credentials = $this->serviceCredentialsProvider->getCurrencyServiceCredentials($currency);
+		if ((string)$credentials->getServiceId() !== $serviceId) {
+			throw new \InvalidArgumentException('Invalid ITN service.');
+		}
+
+		return new Gateway($credentials->getServiceId(), $credentials->getSharedKey(), $this->getGatewayMode());
+	}
+
+	private function getValidatedOrder($orderId, ItnIn $transaction): array
+	{
+		$order = $this->model_checkout_order->getOrder($orderId);
+		if (!$order || (int)$order['order_status_id'] <= 0 || (string)$order['order_id'] !== $orderId) {
+			throw new \InvalidArgumentException('Invalid ITN order.');
+		}
+
+		if ($order['currency_code'] !== $transaction->getCurrency() || $order['currency_value'] <= 0) {
+			throw new \InvalidArgumentException('ITN currency mismatch.');
+		}
+
+		$amount = $this->currency->format($order['total'], $order['currency_code'], $order['currency_value'], false);
+		if ($amount <= 0 || Formatter::formatAmount($amount) !== $transaction->getAmount()) {
+			throw new \InvalidArgumentException('ITN amount mismatch.');
+		}
+
+		return $order;
+	}
+
+	private function handlePaymentStatus($status, array $order): void
+	{
+		LibraryLoader::loadBluepaymentLibrary($this->registry, 'BluePayment/Service/Itn/Result/Result', $this->registry);
+		/** @var Itn $itn */
+		$itn = LibraryLoader::loadBluepaymentLibrary($this->registry, 'BluePayment/Service/Itn/Itn', $this->registry);
+
+		foreach (['Failure', 'Success', 'Pending'] as $name) {
+			$itn->addResult(LibraryLoader::loadBluepaymentLibrary($this->registry, 'BluePayment/Service/Itn/Result/' . $name, $this->registry));
+		}
+
+		$itn->handle($status, (int)$order['order_id'], (int)$order['order_status_id']);
 	}
 }
